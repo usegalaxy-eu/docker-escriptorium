@@ -118,15 +118,15 @@ Galaxy collects three outputs from directories inside the job working tree:
 
 | Output | Default wrapper location | Contents |
 |---|---|---|
-| Resumable session | `projects/session.tar` | PostgreSQL dump, complete media/model files, checksums and version manifest |
+| Resumable session | `projects/session/` (collection) | `database` (PostgreSQL dump), `media` (tar of media/model files without export archives), `manifest` (versions and checksums) |
 | Document exports | `exports/` | Exports created in the app, plus the automatic exports selected at launch |
 | OCR models | `model-exports/` | Current segmentation/recognition model files as individual datasets |
 
 The session archive preserves the database representation of project structure,
 all transcription layers and their history, metadata, annotations and model
 versions. Select it in **Resume an eScriptorium session** on a later run. Restore
-requires a fresh database, the same eScriptorium commit and PostgreSQL major
-version. The original bootstrap username is restored automatically; an explicit
+requires a fresh database and an archive from the same or an older eScriptorium
+release and PostgreSQL major version; the database is migrated after restoring. The original bootstrap username is restored automatically; an explicit
 conflicting `BOOTSTRAP_USER` is rejected. The startup password configuration
 still applies to that account. Members, paths and SHA-256 checksums are validated before restoration;
 links, traversal paths and unexpected members are rejected. Supplied additional
@@ -140,7 +140,7 @@ which is always saved. Exports created inside the app are collected with any
 choice. For standalone containers, `STOP_EXPORT_FORMAT` and `STOP_EXPORT`
 provide the same controls; the Galaxy wrapper sets them from the user's choice.
 
-Periodic checkpoints update `session.tar` when the session is idle. Browser
+Periodic checkpoints update `projects/session/` when the session is idle. Browser
 writes briefly wait behind the checkpoint lock. A failed checkpoint retains the
 previous archive. Set `SNAPSHOT_INTERVAL=0` to disable periodic checkpoints.
 
@@ -175,9 +175,9 @@ it; use the UI save-and-stop button to preserve a complete final session first.
 | `IMPORT_MANIFEST` | unset | Galaxy JSON manifest; otherwise scan import/model directories |
 | `IMPORT_DIR` / `MODEL_DIR` | `/data/import` / `/data/models` | Standalone read-only input folders |
 | `EXPORT_DIR` | `/data/export` | Completed document exports |
-| `PROJECT_DIR` | `/data/project` | Resumable `session.tar` and checkpoints |
+| `PROJECT_DIR` | `/data/project` | Resumable `session/` folder and checkpoints |
 | `MODEL_EXPORT_DIR` | `/data/model-export` | Individual OCR model outputs |
-| `SESSION_ARCHIVE` | unset | Session archive to restore before migrations and imports |
+| `SESSION_ARCHIVE` | unset | Session folder (database.data, media.tar, manifest.json) to restore before migrations and imports |
 | `IMPORT_DOCUMENT_NAME` | `Imported document` | Document for new inputs |
 | `IMPORT_PROJECT_NAME` | `Imported documents` | Project for new inputs |
 | `IMPORT_DOCUMENT_ID` | unset | Explicit target document in an existing/restored database |
