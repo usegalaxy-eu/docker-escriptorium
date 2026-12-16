@@ -61,7 +61,7 @@
                help="The model type is detected automatically. Models appear in the document process panel."/>
         <param name="session_archive" type="data" optional="true" format="tar"
                label="Resume an eScriptorium session"
-               help="Select a session archive produced by this container version. Projects, all transcription layers, annotations, media and model versions are restored. Additional inputs can be imported into the resumed session."/>
+               help="Select a session archive produced by this or an earlier tool version. Projects, all transcription layers, annotations, media and model versions are restored. Additional inputs can be imported into the resumed session."/>
         <param name="export_format" type="select" label="Automatic document exports on exit"
                help="ALTO and PAGE XML export each transcription layer separately; JSON includes all layers. The complete resumable session archive and OCR model files are always saved. Exports created inside the app are collected regardless of this setting.">
             <option value="alto" selected="true">ALTO XML</option>
@@ -93,7 +93,7 @@ stays available: retry saving or resume editing from the dialog.
 Galaxy collects three outputs: a resumable session archive, document exports,
 and OCR models. The session archive preserves project structure, transcription
 history, metadata, annotations and model versions. Restore it with the same
-container version; PAGE/ALTO archives remain available for other tools.
+or a later tool version; PAGE/ALTO archives remain available for other tools.
 
 Choose **Automatic document exports on exit** when launching the tool: ALTO XML
 (the default), PAGE XML, JSON, or no automatic document exports. This choice

@@ -86,13 +86,54 @@ def control(request):
 
 
 BUTTON_HTML = r"""
-<div id="galaxy-stop-button" style="position:fixed;bottom:16px;right:16px;z-index:100000">
-<button style="background:#a94442;color:white;border:0;border-radius:6px;padding:12px;cursor:pointer;display:flex;align-items:center;gap:8px"><img src="/static/images/galaxy-logo.png" alt="" aria-hidden="true" width="28" height="22" style="object-fit:contain;background:white;border-radius:3px;padding:2px">Save results and stop session</button>
+<div id="galaxy-stop-button" style="position:fixed;top:16px;right:16px;z-index:100000;display:flex;align-items:stretch;background:#a94442;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,.3)">
+<span title="Drag to move" aria-hidden="true" style="cursor:move;touch-action:none;user-select:none;color:white;display:flex;align-items:center;padding:0 2px 0 8px;font-size:18px;opacity:.8">&#x2807;</span>
+<button style="background:transparent;color:white;border:0;border-radius:6px;padding:12px 12px 12px 6px;cursor:pointer;display:flex;align-items:center;gap:8px"><img src="/static/images/galaxy-logo.png" alt="" aria-hidden="true" width="28" height="22" style="object-fit:contain;background:white;border-radius:3px;padding:2px">Save results and stop session</button>
 </div>
 <script>
 (function () {
   const box = document.getElementById('galaxy-stop-button');
   const button = box.querySelector('button');
+  // Drag the button by its handle so it can be moved off eScriptorium's own
+  // controls; the position is kept for the following page loads.
+  const handle = box.querySelector('span');
+  const KEY = 'galaxy-stop-button-position';
+  function place(left, top) {
+    left = Math.max(0, Math.min(left, window.innerWidth - box.offsetWidth));
+    top = Math.max(0, Math.min(top, window.innerHeight - box.offsetHeight));
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
+    box.style.right = 'auto';
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY));
+    if (saved) place(saved.left, saved.top);
+  } catch (error) {}
+  window.addEventListener('resize', function () {
+    if (box.style.right === 'auto') place(box.offsetLeft, box.offsetTop);
+  });
+  handle.addEventListener('pointerdown', function (event) {
+    event.preventDefault();
+    handle.setPointerCapture(event.pointerId);
+    const dx = event.clientX - box.offsetLeft, dy = event.clientY - box.offsetTop;
+    function move(event) { place(event.clientX - dx, event.clientY - dy); }
+    function end() {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      try { localStorage.setItem(KEY, JSON.stringify({left: box.offsetLeft, top: box.offsetTop})); } catch (error) {}
+    }
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  });
+  // Double-click the handle to put the button back to the top right.
+  handle.addEventListener('dblclick', function () {
+    try { localStorage.removeItem(KEY); } catch (error) {}
+    box.style.left = '';
+    box.style.top = '16px';
+    box.style.right = '16px';
+  });
   let overlay, message, actions;
   function csrf() {
     const token = document.cookie.match(/(?:^|; )csrftoken=([^;]*)/);

@@ -107,7 +107,8 @@ RUN su escriptorium -p -c "cd /home/escriptorium/escriptorium/app && \
 # The home directory must be traversable for nginx (www-data) to serve
 # /static/ from app/static — newer Debian useradd defaults to HOME_MODE 0700,
 # which caused 403s on all static content.
-RUN chmod 755 /home/escriptorium
+RUN chmod 755 /home/escriptorium && \
+    install -d -o escriptorium -g escriptorium /home/escriptorium/escriptorium/app/media
 
 # Directories for Galaxy Interactive Tool integration (and standalone use):
 # IMPORT_DIR holds files auto-imported at startup, EXPORT_DIR receives

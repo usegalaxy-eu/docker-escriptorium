@@ -58,7 +58,8 @@ def database():
     print(json.dumps({"fresh": fresh}))
 
 
-def application(fresh):
+def application(mode):
+    fresh = mode == "fresh"
     os.chdir(APP_DIR)
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "escriptorium.settings")
     # Upstream migration 0004 uses these names when it seeds the first account.
@@ -75,6 +76,12 @@ def application(fresh):
     from django.core.management import call_command
 
     call_command("migrate", interactive=False)
+    if mode == "restored":
+        # Session archives leave out export files, so their Download rows would be
+        # dangling, and the export watcher would hand old exports to Galaxy again.
+        from reporting.models import Download
+
+        Download.objects.all().delete()
     user, created = get_user_model().objects.get_or_create(
         username=os.environ["DJANGO_SU_NAME"]
     )
@@ -92,7 +99,7 @@ def main():
         database()
         return
     if len(sys.argv) > 1 and sys.argv[1] == "application":
-        application(sys.argv[2] == "fresh")
+        application(sys.argv[2])
         return
     try:
         print("Database initialization started.", flush=True)
@@ -127,9 +134,10 @@ def main():
             )
         atomic_json(BOOTSTRAP, {"user": os.getenv("BOOTSTRAP_USER", "admin")})
         owner = pwd.getpwnam("escriptorium")
-        if MEDIA_DIR.exists():
-            for path in [MEDIA_DIR, *MEDIA_DIR.rglob("*")]:
-                os.chown(path, owner.pw_uid, owner.pw_gid, follow_symlinks=False)
+        # Create media before the app starts
+        MEDIA_DIR.mkdir(exist_ok=True)
+        for path in [MEDIA_DIR, *MEDIA_DIR.rglob("*")]:
+            os.chown(path, owner.pw_uid, owner.pw_gid, follow_symlinks=False)
         subprocess.run(
             [
                 "runuser",
@@ -139,7 +147,9 @@ def main():
                 sys.executable,
                 __file__,
                 "application",
-                "fresh" if fresh and not archive else "existing",
+                "restored" if archive and fresh
+                else "fresh" if fresh
+                else "existing",
             ],
             check=True,
         )

@@ -687,6 +687,10 @@ def check_stop(stack):
         any(name.startswith("media/") for name in manifest["files"]),
         "Session archive contains no media",
     )
+    require(
+        not any(name.startswith("media/users/") for name in manifest["files"]),
+        "Session archive contains export archives",
+    )
     if stack.has_models:
         require(
             bool(list((stack.workdir / "model-exports").glob("*"))),
@@ -1016,6 +1020,11 @@ def main(suite=None):
                 require(
                     stack.session_fixture("inspect") == roundtrip["scene"],
                     "Restored project, annotations, layers, history or model bytes changed",
+                )
+                stack.authenticate()
+                require(
+                    not stack.items("/api/downloads/"),
+                    "Restored session would hand earlier exports to Galaxy again",
                 )
 
     def models_only():

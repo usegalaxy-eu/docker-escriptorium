@@ -15,6 +15,9 @@ from galaxy_runtime import MEDIA_DIR, bootstrap_user, digest
 
 VERSION = "26.10"
 COMMIT_FILE = Path("/opt/galaxy/upstream-commit")
+# Export archives (media/users/<id>/) are already Galaxy outputs and contain the
+# page images again; archiving them made every resumed session carry all earlier exports.
+EXCLUDED_MEDIA = {"users"}
 
 
 def database_environment():
@@ -36,6 +39,25 @@ def identity():
         "escriptorium_commit": COMMIT_FILE.read_text().strip(),
         "postgres_major": int(re.search(r"PostgreSQL\) (\d+)", version)[1]),
     }
+
+
+def version(value):
+    return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+
+
+def restorable(manifest, current):
+    """Archives from the same or an older release can get restored because pg_restore can read dumps of
+    older PostgreSQL versions after Django migrations. """
+    old_release = version(manifest.get("escriptorium_version"))
+    old_postgres = manifest.get("postgres_major")
+    # compare version tuple for escritproium and postgres, require save version <= tool version
+    return (
+        manifest.get("schema_version") == current["schema_version"]
+        and bool(old_release)
+        and old_release <= version(current["escriptorium_version"])
+        and isinstance(old_postgres, int)
+        and old_postgres <= current["postgres_major"]
+    )
 
 
 def verify(path, *, compatible=True):
@@ -65,11 +87,9 @@ def verify(path, *, compatible=True):
         if manifest_member.size > 16 * 1024 * 1024:
             raise ValueError("Session manifest is too large")
         manifest = json.load(archive.extractfile(manifest_member))
-        if compatible and any(
-            manifest.get(key) != value for key, value in identity().items()
-        ):
+        if compatible and not restorable(manifest, identity()):
             raise ValueError(
-                "Session archive requires the same eScriptorium commit and PostgreSQL major version"
+                "Session archive was made by a newer eScriptorium or PostgreSQL version"
             )
         if manifest.get("schema_version") != 1 or "database.dump" not in manifest.get(
             "files", {}
@@ -109,6 +129,8 @@ def create(destination, *, timeout=300):
         files = {"database.dump": dump}
         if MEDIA_DIR.exists():
             for path in sorted(MEDIA_DIR.rglob("*")):
+                if path.relative_to(MEDIA_DIR).parts[0] in EXCLUDED_MEDIA:
+                    continue
                 if path.is_symlink():
                     raise ValueError(f"Cannot archive a symlink in media: {path}")
                 if path.is_file():
