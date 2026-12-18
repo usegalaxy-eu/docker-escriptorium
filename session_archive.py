@@ -1,6 +1,8 @@
-"""Versioned, checked PostgreSQL + media session archives (no Django import)."""
+"""Versioned, checked PostgreSQL + media sessions (no Django import).
 
-import io
+A session is a folder of three files that Galaxy collects as a list collection
+with the elements database, media and manifest."""
+
 import json
 import os
 import re
@@ -15,6 +17,9 @@ from galaxy_runtime import MEDIA_DIR, bootstrap_user, digest
 
 VERSION = "26.10"
 COMMIT_FILE = Path("/opt/galaxy/upstream-commit")
+DATABASE = "database.data"
+MEDIA = "media.tar"
+MANIFEST = "manifest.json"
 # Export archives (media/users/<id>/) are already Galaxy outputs and contain the
 # page images again; archiving them made every resumed session carry all earlier exports.
 EXCLUDED_MEDIA = {"users"}
@@ -34,7 +39,7 @@ def database_environment():
 def identity():
     version = subprocess.check_output(["pg_dump", "--version"], text=True)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "escriptorium_version": VERSION,
         "escriptorium_commit": COMMIT_FILE.read_text().strip(),
         "postgres_major": int(re.search(r"PostgreSQL\) (\d+)", version)[1]),
@@ -61,139 +66,120 @@ def restorable(manifest, current):
 
 
 def verify(path, *, compatible=True):
-    """Reject links, traversal, duplicate members, extra/missing files and bad hashes."""
-    import hashlib
-
-    with tarfile.open(path, "r:") as archive:
-        members = archive.getmembers()
-        names = [member.name for member in members]
-        if len(set(names)) != len(names):
-            raise ValueError("Session archive contains duplicate paths")
-        for member in members:
+    """Check the manifest, file sizes and hashes, and reject links, traversal and
+    duplicate members in the media tar."""
+    path = Path(path)
+    if (path / MANIFEST).stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("Session manifest is too large")
+    manifest = json.loads((path / MANIFEST).read_text())
+    if compatible and not restorable(manifest, identity()):
+        raise ValueError(
+            "Session was saved by a newer or incompatible eScriptorium or PostgreSQL version"
+        )
+    if manifest.get("schema_version") != 2 or set(manifest.get("files", {})) != {
+        DATABASE,
+        MEDIA,
+    }:
+        raise ValueError("Invalid session manifest")
+    for name, expected in manifest["files"].items():
+        if (path / name).stat().st_size != expected["size"] or digest(
+            path / name
+        ) != expected["sha256"]:
+            raise ValueError(f"Session checksum failed: {name}")
+    with tarfile.open(path / MEDIA, "r:") as archive:
+        names = set()
+        for member in archive.getmembers():
             name = PurePosixPath(member.name)
             if (
                 not member.isfile()
                 or name.is_absolute()
                 or ".." in name.parts
                 or str(name) != member.name
+                or member.name in names
             ):
-                raise ValueError(f"Invalid session archive path: {member.name}")
-            if member.name not in (
-                "manifest.json",
-                "database.dump",
-            ) and not member.name.startswith("media/"):
-                raise ValueError(f"Unexpected session archive member: {member.name}")
-        manifest_member = archive.getmember("manifest.json")
-        if manifest_member.size > 16 * 1024 * 1024:
-            raise ValueError("Session manifest is too large")
-        manifest = json.load(archive.extractfile(manifest_member))
-        if compatible and not restorable(manifest, identity()):
-            raise ValueError(
-                "Session archive was made by a newer eScriptorium or PostgreSQL version"
-            )
-        if manifest.get("schema_version") != 1 or "database.dump" not in manifest.get(
-            "files", {}
-        ):
-            raise ValueError("Invalid session manifest")
-        if set(names) != {"manifest.json", *manifest["files"]}:
-            raise ValueError("Session archive members do not match its manifest")
-        for name, expected in manifest["files"].items():
-            member = archive.getmember(name)
-            value = hashlib.sha256()
-            with archive.extractfile(member) as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    value.update(chunk)
-            if (
-                member.size != expected["size"]
-                or value.hexdigest() != expected["sha256"]
-            ):
-                raise ValueError(f"Session archive checksum failed: {name}")
-        return manifest
+                raise ValueError(f"Invalid session media path: {member.name}")
+            names.add(member.name)
+    return manifest
 
 
 def create(destination, *, timeout=300):
+    """Write the session folder next to the destination and swap it in, so a failed
+    or interrupted save keeps the previous checkpoint."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     with tempfile.TemporaryDirectory(
         prefix=".session-", dir=destination.parent
     ) as temporary:
-        temporary = Path(temporary)
-        dump = temporary / "database.dump"
+        session = Path(temporary) / "session"
+        session.mkdir()
         subprocess.run(
-            ["pg_dump", "--format=custom", "--file", str(dump)],
+            ["pg_dump", "--format=custom", "--file", str(session / DATABASE)],
             env=database_environment(),
             check=True,
             timeout=timeout,
         )
-        files = {"database.dump": dump}
-        if MEDIA_DIR.exists():
-            for path in sorted(MEDIA_DIR.rglob("*")):
-                if path.relative_to(MEDIA_DIR).parts[0] in EXCLUDED_MEDIA:
-                    continue
-                if path.is_symlink():
-                    raise ValueError(f"Cannot archive a symlink in media: {path}")
-                if path.is_file():
-                    files["media/" + str(path.relative_to(MEDIA_DIR))] = path
+        with tarfile.open(session / MEDIA, "w") as archive:
+            if MEDIA_DIR.exists():
+                for path in sorted(MEDIA_DIR.rglob("*")):
+                    name = path.relative_to(MEDIA_DIR)
+                    if name.parts[0] in EXCLUDED_MEDIA:
+                        continue
+                    if path.is_symlink():
+                        raise ValueError(f"Cannot archive a symlink in media: {path}")
+                    if path.is_file():
+                        if time.monotonic() - started >= timeout:
+                            raise TimeoutError("Session backup timed out")
+                        archive.add(path, arcname=str(name), recursive=False)
         manifest = {
             **identity(),
             "created_at": time.time(),
             "bootstrap_user": bootstrap_user(),
-            "files": {},
-        }
-        archive_path = temporary / "session.tar"
-        with tarfile.open(archive_path, "w") as archive:
-            for name, path in files.items():
-                if time.monotonic() - started >= timeout:
-                    raise TimeoutError("Session backup timed out")
-                manifest["files"][name] = {
-                    "size": path.stat().st_size,
-                    "sha256": digest(path),
+            "files": {
+                name: {
+                    "size": (session / name).stat().st_size,
+                    "sha256": digest(session / name),
                 }
-                archive.add(path, arcname=name, recursive=False)
-            encoded = json.dumps(manifest).encode()
-            info = tarfile.TarInfo("manifest.json")
-            info.size = len(encoded)
-            archive.addfile(info, io.BytesIO(encoded))
-        verify(archive_path)
-        with archive_path.open("rb") as archive:
-            os.fsync(archive.fileno())
-        os.replace(archive_path, destination)
+                for name in (DATABASE, MEDIA)
+            },
+        }
+        (session / MANIFEST).write_text(json.dumps(manifest))
+        verify(session)
+        for name in (DATABASE, MEDIA, MANIFEST):
+            with (session / name).open("rb") as written:
+                os.fsync(written.fileno())
+        if destination.exists():
+            destination.rename(Path(temporary) / "previous")
+        session.rename(destination)
     return manifest
 
 
 def restore(source, *, timeout=300):
+    source = Path(source)
     manifest = verify(source)
     if os.getenv("BOOTSTRAP_USER") and os.environ["BOOTSTRAP_USER"] != manifest.get(
         "bootstrap_user", "admin"
     ):
         raise ValueError("Restore with the original BOOTSTRAP_USER or leave it unset")
-    with tempfile.TemporaryDirectory(prefix="restore-session-") as temporary:
-        temporary = Path(temporary)
-        with tarfile.open(source, "r:") as archive:
-            # All members were validated; copy regular files without applying archive modes.
-            for member in archive.getmembers():
-                destination = temporary / member.name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with (
-                    archive.extractfile(member) as data,
-                    destination.open("wb") as output,
-                ):
-                    shutil.copyfileobj(data, output)
-        subprocess.run(
-            [
-                "pg_restore",
-                "--exit-on-error",
-                "--no-owner",
-                "--no-privileges",
-                "--dbname",
-                os.getenv("POSTGRES_DB", "escriptorium"),
-                str(temporary / "database.dump"),
-            ],
-            env=database_environment(),
-            check=True,
-            timeout=timeout,
-        )
-        if (temporary / "media").exists():
-            shutil.copytree(temporary / "media", MEDIA_DIR, dirs_exist_ok=True)
+    subprocess.run(
+        [
+            "pg_restore",
+            "--exit-on-error",
+            "--no-owner",
+            "--no-privileges",
+            "--dbname",
+            os.getenv("POSTGRES_DB", "escriptorium"),
+            str(source / DATABASE),
+        ],
+        env=database_environment(),
+        check=True,
+        timeout=timeout,
+    )
+    with tarfile.open(source / MEDIA, "r:") as archive:
+        # All members were validated; copy regular files without applying archive modes.
+        for member in archive.getmembers():
+            target = MEDIA_DIR / member.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as data, target.open("wb") as output:
+                shutil.copyfileobj(data, output)
     return manifest

@@ -206,7 +206,7 @@ def flush_and_shutdown(api, state):
         export_models(api, deadline)
         status(SHUTDOWN, "snapshotting", "Saving the resumable session archive")
         with write_lock(exclusive=True):
-            create_archive(PROJECT_DIR / "session.tar", timeout=remaining(deadline))
+            create_archive(PROJECT_DIR / "session", timeout=remaining(deadline))
         status(SHUTDOWN, "complete", "All results and the session archive were saved")
         result = subprocess.run(
             [
@@ -278,7 +278,7 @@ def main():
                             t["workflow_state"] in (0, 1)
                             for t in api.tasks(time.monotonic() + 30)
                         ):
-                            create_archive(PROJECT_DIR / "session.tar", timeout=120)
+                            create_archive(PROJECT_DIR / "session", timeout=120)
                             log("Saved periodic session checkpoint")
             except Exception as exc:
                 log(f"Checkpoint failed; previous archive retained: {exc}")

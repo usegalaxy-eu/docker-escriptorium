@@ -116,6 +116,8 @@ def main():
         archive = os.getenv("SESSION_ARCHIVE")
         restored = STATE_DIR / "restored-archive"
         if archive:
+            # The manifest holds the hashes of the other session files.
+            session = digest(os.path.join(archive, "manifest.json"))
             if fresh:
                 from session_archive import restore
 
@@ -125,8 +127,8 @@ def main():
                 os.environ.setdefault(
                     "BOOTSTRAP_USER", manifest.get("bootstrap_user", "admin")
                 )
-                restored.write_text(digest(archive))
-            elif not restored.exists() or restored.read_text() != digest(archive):
+                restored.write_text(session)
+            elif not restored.exists() or restored.read_text() != session:
                 raise RuntimeError("Restoring a session requires a fresh database")
         if archive and BOOTSTRAP.exists():
             os.environ.setdefault(

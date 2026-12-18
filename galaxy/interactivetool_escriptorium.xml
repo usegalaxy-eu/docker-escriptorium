@@ -26,7 +26,11 @@
             export STOP_EXPORT_FORMAT='$export_format' &&
         #end if
         #if $session_archive:
-            export SESSION_ARCHIVE='$session_archive' &&
+            mkdir -p session-restore &&
+            ln -sf '$session_archive["database"]' session-restore/database.data &&
+            ln -sf '$session_archive["media"]' session-restore/media.tar &&
+            ln -sf '$session_archive["manifest"]' session-restore/manifest.json &&
+            export SESSION_ARCHIVE="\$PWD/session-restore" &&
         #end if
         exec /usr/local/bin/docker-entrypoint.sh
     ]]></command>
@@ -59,9 +63,9 @@
         <param name="kraken_models" type="data" multiple="true" optional="true" format="mlmodel,safetensors"
                label="Kraken segmentation or recognition models"
                help="The model type is detected automatically. Models appear in the document process panel."/>
-        <param name="session_archive" type="data" optional="true" format="tar"
+        <param name="session_archive" type="data_collection" collection_type="list" optional="true"
                label="Resume an eScriptorium session"
-               help="Select a session archive produced by this or an earlier tool version. Projects, all transcription layers, annotations, media and model versions are restored. Additional inputs can be imported into the resumed session."/>
+               help="Select a resumable session collection (database, media, manifest) produced by this or an earlier tool version. Projects, all transcription layers, annotations, media and model versions are restored. Additional inputs can be imported into the resumed session."/>
         <param name="export_format" type="select" label="Automatic document exports on exit"
                help="ALTO and PAGE XML export each transcription layer separately; JSON includes all layers. The complete resumable session archive and OCR model files are always saved. Exports created inside the app are collected regardless of this setting.">
             <option value="alto" selected="true">ALTO XML</option>
@@ -71,7 +75,9 @@
         </param>
     </inputs>
     <outputs>
-        <data name="session" format="tar" from_work_dir="projects/session.tar" label="eScriptorium resumable session"/>
+        <collection name="session" type="list" label="eScriptorium resumable session">
+            <discover_datasets pattern="__designation_and_ext__" directory="projects/session"/>
+        </collection>
         <collection name="exports" type="list" label="eScriptorium document exports">
             <discover_datasets pattern="(?P&lt;name&gt;[^.].*)\.(?P&lt;ext&gt;zip|json|xml|txt|tar\.gz|data)$" directory="exports"/>
         </collection>

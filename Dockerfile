@@ -1,4 +1,47 @@
-# Start from slim Python image
+FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS build
+
+# get deps we need for git & frontent build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential libpq-dev libxml2-dev libxslt-dev zlib1g-dev \
+    libffi-dev libssl-dev git curl ca-certificates && \
+    curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /home/escriptorium
+
+RUN git clone https://gitlab.com/scripta/escriptorium.git && \
+    cd escriptorium && \
+    git checkout v26.10
+
+# Install Python deps from PyPI.
+# Kraken accepts torch<=2.14, Pin kombu to the celery 5.3.x line to keep dependencies happy
+# and filter out passim and pyspark as we disable the default TEXT_ALIGNMENT which is disabled/unset by default.
+ARG TORCH_VERSION=2.14.0
+ARG TORCHVISION_VERSION=0.29.2
+RUN pip install --upgrade "pip<24.1" --no-cache-dir && \
+    pip install --no-cache-dir "torch==$TORCH_VERSION" "torchvision==$TORCHVISION_VERSION" \
+        --index-url https://download.pytorch.org/whl/cpu && \
+    grep -vE 'passim|pyspark' ./escriptorium/app/requirements.txt > /tmp/requirements.txt && \
+    pip install --no-cache-dir -r /tmp/requirements.txt "kombu~=5.3.6" && \
+    rm /tmp/requirements.txt && \
+    pip install --no-cache-dir flower requests
+
+# Build the frontend.
+# Keep front/dist in place: Django reads front/dist/webpack-stats.json
+# (WEBPACK_LOADER config) and `collectstatic` copies the bundles to
+# app/static, which is what nginx serves under /static/.
+RUN cd /home/escriptorium/escriptorium/front && \
+    npm ci && \
+    npm run production && \
+    npm cache clean --force
+
+# Record the checked-out upstream commit here, as git is not in the runtime
+# image. Session archives store it for reference.
+RUN mkdir -p /opt/galaxy && \
+    git -C /home/escriptorium/escriptorium rev-parse HEAD > /opt/galaxy/upstream-commit
+
+# Assemble the runtime image from the services and the built environment.
 FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
 
 ENV DB_NAME=escriptorium \
@@ -14,48 +57,18 @@ ENV DB_NAME=escriptorium \
     SECRET_KEY=please-change-me \
     CSRF_TRUSTED_ORIGINS=http://localhost
 
-# Install system dependencies
-# default-jre is needed by the 'jvm' celery queue (pyspark based text alignment)
-RUN apt-get update && apt-get install -y \
-    build-essential libpq-dev libxml2-dev libxslt-dev zlib1g-dev \
-    libffi-dev libssl-dev git curl wget \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     redis postgresql postgresql-contrib \
-    libleptonica-dev libvips nano default-jre \
-    tesseract-ocr supervisor && \
-    curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && \
-    apt-get update && apt-get install -y nodejs \
-    && apt-get clean
-
-# Add non privileged user to run the app
-RUN addgroup --system uwsgi
-RUN adduser --system --no-create-home --ingroup uwsgi uwsgi
+    libvips supervisor nginx && \
+    rm -rf /var/lib/apt/lists/*
 
 # Create app user and working dir
 RUN useradd -ms /bin/bash escriptorium
 WORKDIR /home/escriptorium
 
-RUN git clone https://gitlab.com/scripta/escriptorium.git && \
-    cd escriptorium && \
-    git checkout v26.10 && \
-    chown escriptorium:escriptorium ../escriptorium -R
-
-# Install Python deps (uWSGI is part of requirements.txt).
-# Pin kombu to the celery 5.3.x line: unpinned, pip grabs kombu 5.7 whose
-# redis transport requires redis-py>=6.1 while requirements.txt pins
-# redis~=4.4.4 — the celery workers then crash-loop with VersionMismatch.
-RUN pip install --upgrade "pip<24.1" --no-cache-dir && \
-    pip install --no-cache-dir -r ./escriptorium/app/requirements.txt "kombu~=5.3.6" && \
-    pip install --no-cache-dir flower requests
-
-# Build the frontend.
-# Keep front/dist in place: Django reads front/dist/webpack-stats.json
-# (WEBPACK_LOADER config) and `collectstatic` copies the bundles to
-# app/static, which is what nginx serves under /static/.
-RUN cd /home/escriptorium/escriptorium/front && \
-    npm ci && \
-    npm run production && \
-    npm cache clean --force && \
-    chown escriptorium:escriptorium /home/escriptorium/escriptorium/ -R
+COPY --from=build /usr/local /usr/local
+COPY --from=build --chown=escriptorium:escriptorium /home/escriptorium/escriptorium /home/escriptorium/escriptorium
+COPY --from=build /opt/galaxy/upstream-commit /opt/galaxy/upstream-commit
 
 # Add supervisord config
 COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
@@ -64,12 +77,13 @@ COPY wait-for-db.sh /wait-for-db.sh
 COPY import-data.py /import-data.py
 COPY export-watcher.py /export-watcher.py
 COPY galaxy_runtime.py session_archive.py initialize.py run_stack.py /opt/galaxy/
+# OpenBLAS, libvips and nginx start one thread or process per host CPU,
+# which runs into Galaxy's pids limit (it counts threads) on large hosts.
 ENV PYTHONPATH=/opt/galaxy:/home/escriptorium/escriptorium/app \
     CELERY_CONCURRENCY=2 \
-    UWSGI_PROCESSES=2
-ARG ESCRIPTORIUM_COMMIT=51b2ee62c307bd13eb0f6bad894f124eee7265cc
-RUN git -c safe.directory=/home/escriptorium/escriptorium -C /home/escriptorium/escriptorium rev-parse HEAD > /opt/galaxy/upstream-commit && \
-    test "$(cat /opt/galaxy/upstream-commit)" = "$ESCRIPTORIUM_COMMIT"
+    UWSGI_PROCESSES=2 \
+    OPENBLAS_NUM_THREADS=1 \
+    VIPS_CONCURRENCY=1
 
 # Galaxy-facing HTTP entry point; backing services stay internal.
 EXPOSE 80
@@ -78,11 +92,10 @@ EXPOSE 80
 COPY docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh /wait-for-db.sh /django-init.sh
 
-RUN apt-get install -y nginx
-
-# /etc/nginx/conf.d/main.conf
-#RUN rm /etc/nginx/conf.d/default.conf
 COPY nginx.conf /etc/nginx/sites-available/default
+# Use one nginx worker instead of one per host CPU. we change the default main config as
+# worker_processes can only be set there
+RUN sed -i 's/^worker_processes auto;/worker_processes 1;/' /etc/nginx/nginx.conf
 # Custom "starting up" page served on 502/503/504 while the stack initializes
 COPY nginx/startup.html /usr/share/nginx/html/startup.html
 
@@ -96,11 +109,8 @@ COPY docker-settings-patch.py /tmp/docker-settings-patch.py
 RUN cat /tmp/docker-settings-patch.py >> /home/escriptorium/escriptorium/app/escriptorium/settings.py && \
     rm /tmp/docker-settings-patch.py
 
-# Collect static files once at build time so nginx serves them immediately.
-# Run as the escriptorium user: the
-# Django setup also creates app/escriptorium/logs/error.log, which must be
-# writable by the runtime user (uwsgi) — as root it would break app startup.
-# collectstatic needs no database.
+# Collect static files once at build time so nginx serves them immediately
+# this runs as escriptorium so it can write files into the app folder
 RUN su escriptorium -p -c "cd /home/escriptorium/escriptorium/app && \
     python manage.py collectstatic --noinput"
 

@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -142,6 +143,21 @@ def require(condition, message):
         raise Failure(message)
 
 
+def copy_session(source, target, timeout):
+    """Copy a session folder that checkpoints may replace while it is copied."""
+    from session_archive import verify
+
+    def copied():
+        shutil.rmtree(target, ignore_errors=True)
+        try:
+            shutil.copytree(source, target)
+            return verify(target, compatible=False)
+        except (OSError, ValueError):
+            return None
+
+    wait_for("a complete session copy", copied, timeout)
+
+
 def wait_for(description, predicate, timeout, interval=1):
     """Use real elapsed time, including the time spent inside each probe."""
     start = time.monotonic()
@@ -223,9 +239,21 @@ class Stack:
             "SNAPSHOT_INTERVAL": "0",
             **(env or {}),
         }
+        session = None
         if archive:
-            shutil.copyfile(archive, self.workdir / "restore.tar")
-            self.env["SESSION_ARCHIVE"] = "/galaxy-job/restore.tar"
+            # Galaxy hands the collection elements over as .dat datasets.
+            (self.workdir / "restore-inputs").mkdir()
+            session = {}
+            for index, (element, name) in enumerate(
+                (
+                    ("database", "database.data"),
+                    ("media", "media.tar"),
+                    ("manifest", "manifest.json"),
+                )
+            ):
+                target = self.workdir / "restore-inputs" / f"dataset_{index}.dat"
+                shutil.copyfile(Path(archive) / name, target)
+                session[element] = f"/galaxy-job/restore-inputs/{target.name}"
         # Render the actual Galaxy configfile. Inputs deliberately have .dat
         # paths and XML precedes its image, as happens with Galaxy datasets.
         from Cheetah.Template import Template
@@ -268,7 +296,7 @@ class Stack:
         context = {
             **groups,
             "input_manifest": "/galaxy-job/inputs.json",
-            "session_archive": "/galaxy-job/restore.tar" if archive else None,
+            "session_archive": session,
             "export_format": (
                 "none"
                 if self.env.get("STOP_EXPORT", "true").lower() in ("false", "0", "no")
@@ -682,14 +710,13 @@ def check_stop(stack):
     stack.verify_archive()
     from session_archive import verify
 
-    manifest = verify(stack.workdir / "projects/session.tar", compatible=False)
+    verify(stack.workdir / "projects/session", compatible=False)
+    with tarfile.open(stack.workdir / "projects/session/media.tar") as media:
+        names = media.getnames()
+    require(bool(names), "Session contains no media")
     require(
-        any(name.startswith("media/") for name in manifest["files"]),
-        "Session archive contains no media",
-    )
-    require(
-        not any(name.startswith("media/users/") for name in manifest["files"]),
-        "Session archive contains export archives",
+        not any(name.startswith("users/") for name in names),
+        "Session contains export archives",
     )
     if stack.has_models:
         require(
@@ -966,9 +993,11 @@ def main(suite=None):
                 with report.check("Save results and stop session"):
                     check_stop(stack)
                     if args.suite in ("all", "session"):
-                        roundtrip["archive"] = artifacts / "session.tar"
-                        shutil.copyfile(
-                            stack.workdir / "projects/session.tar", roundtrip["archive"]
+                        roundtrip["archive"] = artifacts / "session"
+                        copy_session(
+                            stack.workdir / "projects/session",
+                            roundtrip["archive"],
+                            stack.timeout,
                         )
 
     def protected():
@@ -989,15 +1018,14 @@ def main(suite=None):
                 stack.authenticate()
                 wait_for(
                     "empty-session checkpoint with custom credentials",
-                    lambda: (stack.workdir / "projects/session.tar").is_file(),
+                    lambda: (stack.workdir / "projects/session/manifest.json").is_file(),
                     stack.timeout,
                 )
-                from session_archive import verify
-
-                verify(stack.workdir / "projects/session.tar", compatible=False)
-                roundtrip["custom_archive"] = artifacts / "custom-session.tar"
-                shutil.copyfile(
-                    stack.workdir / "projects/session.tar", roundtrip["custom_archive"]
+                roundtrip["custom_archive"] = artifacts / "custom-session"
+                copy_session(
+                    stack.workdir / "projects/session",
+                    roundtrip["custom_archive"],
+                    stack.timeout,
                 )
 
     def restored():

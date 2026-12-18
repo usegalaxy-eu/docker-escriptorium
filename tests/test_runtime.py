@@ -192,6 +192,35 @@ class ImportTests(unittest.TestCase):
                     self.assertIn(f"export STOP_EXPORT_FORMAT='{value}'", command)
                 self.assertIn('export PROJECT_DIR="$PWD/projects"', command)
 
+    def test_galaxy_session_collection_is_linked_for_restore(self):
+        from Cheetah.Template import Template
+
+        wrapper = ET.parse(ROOT / "galaxy/interactivetool_escriptorium.xml").getroot()
+        session = {
+            "database": "/datasets/dataset_1.dat",
+            "media": "/datasets/dataset_2.dat",
+            "manifest": "/datasets/dataset_3.dat",
+        }
+        command = str(
+            Template(
+                wrapper.find("command").text,
+                searchList=[
+                    {
+                        "input_manifest": "/configs/inputs.json",
+                        "session_archive": session,
+                        "export_format": "alto",
+                    }
+                ],
+            )
+        )
+        for element, name in (
+            ("database", "database.data"),
+            ("media", "media.tar"),
+            ("manifest", "manifest.json"),
+        ):
+            self.assertIn(f"ln -sf '{session[element]}' session-restore/{name}", command)
+        self.assertIn('export SESSION_ARCHIVE="$PWD/session-restore"', command)
+
 
 class ShutdownTests(unittest.TestCase):
     def test_disabling_document_exports_still_saves_session_and_models(self):
@@ -297,34 +326,55 @@ class ShutdownTests(unittest.TestCase):
 
 
 IDENTITY = {
-    "schema_version": 1,
+    "schema_version": 2,
     "escriptorium_version": "26.10",
     "escriptorium_commit": "abc",
     "postgres_major": 17,
 }
 
 
+def dump(command, **kwargs):
+    if "--file" in command:
+        Path(command[command.index("--file") + 1]).write_bytes(b"dump")
+
+
 class ArchiveTests(unittest.TestCase):
     def test_restore_rejects_traversal_and_links_before_database_access(self):
         for name, kind in (
             ("../escape", tarfile.REGTYPE),
-            ("media/link", tarfile.SYMTYPE),
+            ("link", tarfile.SYMTYPE),
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
-                path = Path(folder) / "bad.tar"
-                with tarfile.open(path, "w") as archive:
+                session = Path(folder) / "session"
+                session.mkdir()
+                (session / "database.data").write_bytes(b"dump")
+                with tarfile.open(session / "media.tar", "w") as archive:
                     item = tarfile.TarInfo(name)
                     item.type = kind
                     archive.addfile(item, io.BytesIO())
-                with patch.object(session_archive.subprocess, "run") as restore:
-                    with self.assertRaises(ValueError):
-                        session_archive.restore(path)
+                files = {
+                    file: {
+                        "size": (session / file).stat().st_size,
+                        "sha256": runtime.digest(session / file),
+                    }
+                    for file in ("database.data", "media.tar")
+                }
+                (session / "manifest.json").write_text(
+                    json.dumps({**IDENTITY, "files": files})
+                )
+                with (
+                    patch.object(session_archive, "identity", return_value=IDENTITY),
+                    patch.object(session_archive.subprocess, "run") as restore,
+                ):
+                    with self.assertRaisesRegex(ValueError, "Invalid session media"):
+                        session_archive.restore(session)
                     restore.assert_not_called()
 
     def test_failed_backup_keeps_previous_checkpoint(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "session.tar"
-            path.write_bytes(b"previous checkpoint")
+            path = Path(folder) / "session"
+            path.mkdir()
+            (path / "manifest.json").write_text("previous checkpoint")
             with patch.object(
                 session_archive.subprocess,
                 "run",
@@ -332,7 +382,9 @@ class ArchiveTests(unittest.TestCase):
             ):
                 with self.assertRaises(RuntimeError):
                     session_archive.create(path)
-            self.assertEqual(path.read_bytes(), b"previous checkpoint")
+            self.assertEqual(
+                (path / "manifest.json").read_text(), "previous checkpoint"
+            )
             self.assertEqual(list(Path(folder).iterdir()), [path])
 
     def test_archives_from_older_releases_restore(self):
@@ -343,7 +395,7 @@ class ArchiveTests(unittest.TestCase):
             ({"escriptorium_version": "26.11"}, False),
             ({"postgres_major": 18}, False),
             ({"escriptorium_version": None}, False),
-            ({"schema_version": 2}, False),
+            ({"schema_version": 1}, False),
         ):
             with self.subTest(change=change):
                 manifest = {**IDENTITY, **change}
@@ -352,26 +404,45 @@ class ArchiveTests(unittest.TestCase):
                 )
 
     # an older export from the media/users/ directory should not get reexported again, only pages and the db dump
-    def test_backup_leaves_out_export_archives(self):
+    def test_session_round_trip_leaves_out_export_archives(self):
         with tempfile.TemporaryDirectory() as folder:
             media = Path(folder) / "media"
             (media / "documents").mkdir(parents=True)
             (media / "documents" / "page.png").write_bytes(b"page")
             (media / "users" / "1").mkdir(parents=True)
             (media / "users" / "1" / "export.zip").write_bytes(b"old export")
-
-            def dump(command, **kwargs):
-                Path(command[command.index("--file") + 1]).write_bytes(b"dump")
+            session = Path(folder) / "projects" / "session"
+            restored = Path(folder) / "restored"
 
             with (
                 patch.object(session_archive, "MEDIA_DIR", media),
                 patch.object(session_archive, "identity", return_value=IDENTITY),
                 patch.object(session_archive.subprocess, "run", side_effect=dump),
             ):
-                manifest = session_archive.create(Path(folder) / "session.tar")
+                session_archive.create(session)
+                # A later checkpoint replaces the previous session folder.
+                session_archive.create(session)
             self.assertEqual(
-                set(manifest["files"]), {"database.dump", "media/documents/page.png"}
+                sorted(path.name for path in session.parent.iterdir()), ["session"]
             )
+            self.assertEqual(
+                sorted(path.name for path in session.iterdir()),
+                ["database.data", "manifest.json", "media.tar"],
+            )
+            with tarfile.open(session / "media.tar") as archive:
+                self.assertEqual(archive.getnames(), ["documents/page.png"])
+
+            with (
+                patch.object(session_archive, "MEDIA_DIR", restored),
+                patch.object(session_archive, "identity", return_value=IDENTITY),
+                patch.object(session_archive.subprocess, "run") as pg_restore,
+            ):
+                session_archive.restore(session)
+            self.assertIn(str(session / "database.data"), pg_restore.call_args[0][0])
+            self.assertEqual(
+                (restored / "documents" / "page.png").read_bytes(), b"page"
+            )
+            self.assertFalse((restored / "users").exists())
 
 
 if __name__ == "__main__":
